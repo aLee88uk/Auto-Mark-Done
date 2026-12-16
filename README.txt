@@ -5,7 +5,7 @@ Marks All Map Markers pins as DONE for you, exactly as if you had marked them in
 the game's collectable lists, world props) instead of a key you hold, and it falls back to a manual key for the few things the
 game does not expose. It has three parts:
 
-  LIVE TRACKING  marks pins live while you play (pickups, proximity, skinning, mailing a fish ...).
+  LIVE TRACKING  marks pins live while you play (pickups, proximity, skinning, carrying a fish on your horse ...).
   CATCH UP    at load, marks the pins of collectables you ALREADY had before you installed the mod, from anywhere, no walking.
   CLEAN UP    the reverse: clears pins that are marked done although the game says you do not have that collectable in this save.
 
@@ -44,9 +44,10 @@ HOW EACH KIND OF PIN IS DETECTED
       within catchupRadius = 10 m and be the pin's closest carving, otherwise it is only logged).
 
   Legendary Fish                                         Live Tracking + Catch Up + Clean Up
-      The game's item order equals the challenge list order, so each fish the game counts as SENT is matched to its pin by name:
-      marked at load, and marked straight away when you post a new one at a mailbox. A fish that is caught but not yet sent
-      is not counted. Legendary Northern Pike is not in the game's list, so that pin uses the manual key and is never unmarked.
+      The game's item order equals the challenge list order, so each fish the game counts is matched to its pin by name: marked at
+      load, and marked straight away once you carry a new one on your horse (you do not have to mail it). If you lose the fish
+      afterwards the game stops counting it, and Clean Up unmarks the pin again (on load, or when Clean Up is switched on).
+      Legendary Northern Pike is not in the game's list, so that pin uses the manual key and is never unmarked.
 
   Dreamcatchers                                          Live Tracking + Catch Up + Clean Up
       The game records each dreamcatcher you inspect in your save. The script reads that record: a pin is marked when you inspect
@@ -137,8 +138,8 @@ CLEAN UP  (cards, bones, rock carvings, legendary fish, dreamcatchers, points of
   Switch it with the "Clean Up" row in the F11 menu (the ini value eraserReverse=off|report|unmark is the starting point, the menu
   choice is remembered). Turning it on (or turning a category on) runs the check immediately.
   Warning: do NOT leave it on while you play a throw-away or fresh save, because it would clear marks made on your real save.
-  Note: the game counts a legendary fish only once it has been sent by mail, so a caught-but-unsent fish you marked by hand
-  would be cleared.
+  Note: the game counts a legendary fish once you carry it on your horse and stops counting it if you lose it, so a fish you
+  marked by hand but do not have (lost, or never caught) is cleared.
 
 THE MENU  (F11, key set by toggleKey; Esc or F11 closes it)
   Left panel, categories: "Select all categories", the category groups and every pin category, each with its done / total count.

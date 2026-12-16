@@ -39,9 +39,9 @@ public class AutoMarkDone : Script
     string[] manualKeys = { "K" };
     string padCombo = "LS+RS";   // controller combo for manual mark ("" = off); ini manualPad, the F11 menu choice wins
     float manualRadius = 15f, manualVertical = 30f;
-    float eventRadius = 3.0f, itemRadius = 10f, weaponRadius = 6f;   // pickup event reach: loot 3 m, collectible items 10 m (hats, gems sit far from their pin), weapons 6 m
+    float eventRadius = 3.0f, itemRadius = 10f, weaponRadius = 6f, lootRadius = 8f;   // pickup event reach: loot 3 m, collectible items 10 m (hats, gems sit far from their pin), weapons 6 m
     HashSet<int> eventCats = new HashSet<int> { 24, 15, 16 };   // collectibles, treasure, graves, hunting requests
-    float collectRadius = 6.0f, catchupRadius = 10.0f, dcPinRange = 12f;
+    float collectRadius = 6.0f, catchupRadius = 10.0f, dcPinRange = 12f, carvingRadius = 25f;   // carvingRadius: rock carving pins are hundreds of metres apart, but a pin can sit 15+ m from the carving
     bool dcAuto = true;
     bool shackAuto = true; float shackRadius = 10f, shackHold = 10f, shackVertical = 10f;
     string eraserReverse = "report";
@@ -234,6 +234,7 @@ public class AutoMarkDone : Script
                 case "weaponcategories": weaponCats.Clear(); foreach (var t in List(v)) { int cc; if (int.TryParse(t, out cc)) weaponCats.Add(cc); } break;
                 case "eventradius": if (isF) eventRadius = f; break;
                 case "itemradius": if (isF) itemRadius = f; break;
+                case "lootradius": if (isF) lootRadius = f; break;
                 case "weaponradius": if (isF) weaponRadius = f; break;
                 case "logevents": logEvents = B(v); break;
                 case "eventcategories": eventCats.Clear(); foreach (var t in List(v)) { int cc; if (int.TryParse(t, out cc)) eventCats.Add(cc); } break;
@@ -250,6 +251,7 @@ public class AutoMarkDone : Script
                 case "shackhold": if (isF) shackHold = f; break;
                 case "shackvertical": if (isF) shackVertical = f; break;
                 case "catchupradius": if (isF) catchupRadius = f; break;
+                case "carvingradius": if (isF) carvingRadius = f; break;
                 case "eraserreverse": eraserReverse = v.ToLowerInvariant(); break;
                 case "legendaryauto": legendaryOn = B(v); break;
                 case "probeitems": probeItems = B(v); break;
@@ -382,7 +384,7 @@ public class AutoMarkDone : Script
             case 23: case 20: case 12: case 13: case 11: case 22: case 30: return "Discovered";   // shacks, places, bones, dreamcatchers, cards, rock carvings, landmarks
             case 10: case 16: return "Started";      // bounty posters, hunting requests
             case 18: return "Hunted";                // legendary animals
-            case 19: return "Mailed";                // legendary fish
+            case 19: return "Caught";                // legendary fish (fires once it is carried on the horse, not when mailed)
             case 24: return "Unearthed";             // treasure
             case 32: return "Collected";             // items
             case 33: return "Looted";
@@ -517,6 +519,30 @@ public class AutoMarkDone : Script
             if (probeItems && now > 18000) { ProbeEvents(ped, now); ProbeInventory(ped, now); }
         }
         catch (Exception ex) { Log("Tick error: " + ex.Message); }
+    }
+
+    // reach of a Loot pin = lootRadius, shortened to (distance to the nearest other Loot pin - 1 m) so neighbours never compete, never below eventRadius
+    readonly Dictionary<string, float> lootReach = new Dictionary<string, float>();
+    float LootReach(Pin pin)
+    {
+        float r;
+        if (lootReach.TryGetValue(pin.Id, out r)) return r;
+        float nn = float.MaxValue;
+        foreach (var q in pins) if (q.Cat == 33 && q != pin) { float dx = q.X - pin.X, dy = q.Y - pin.Y, d = (float)Math.Sqrt(dx * dx + dy * dy); if (d < nn) nn = d; }
+        r = Math.Min(lootRadius, Math.Max(eventRadius, nn - 1f));
+        lootReach[pin.Id] = r; return r;
+    }
+    Pin NearestLoot(Vector3 pos)
+    {
+        if (!lootCats.Contains(33)) return null;
+        Pin best = null; float bestD = float.MaxValue;
+        foreach (var q in pins)
+        {
+            if (q.Cat != 33 || !Eligible(q) || Math.Abs(q.Z - pos.Z) > vertical) continue;
+            float d = Dist2D(q, pos);
+            if (d <= LootReach(q) && d < bestD) { best = q; bestD = d; }
+        }
+        return best;
     }
 
     Pin Nearest(Vector3 p, float r, float vert, Func<Pin, bool> filter)
@@ -739,6 +765,17 @@ public class AutoMarkDone : Script
         try { ulong[] buf = new ulong[16]; bool ok; fixed (ulong* ptr = buf) ok = RDR2.Native.SCRIPTS.GET_EVENT_DATA(g, i, ptr, size); return ok ? (uint)(buf[0] & 0xFFFFFFFFUL) : 0u; }
         catch { return 0u; }
     }
+    Dictionary<string, uint> pinItemHash;
+    uint PinItemHash(string name)
+    {
+        if (pinItemHash == null)
+        {
+            pinItemHash = new Dictionary<string, uint>();
+            foreach (var r in ItemRecs) if (r.Hash != 0) pinItemHash[r.Pin] = r.Hash;
+            foreach (var kv in KnownItems) pinItemHash[kv.Value] = kv.Key;
+        }
+        uint h; return pinItemHash.TryGetValue(name, out h) ? h : 0u;
+    }
     int evLogged, evNearLogged, evLastAt, lastEvMark = -10000; uint evLastT;
     static readonly uint[] PickupEvents = {
         (uint)eEventType.InventoryItemPickedUp, (uint)eEventType.LootComplete, (uint)eEventType.PlayerCollectedAmbientPickup };
@@ -758,12 +795,21 @@ public class AutoMarkDone : Script
                 if (pick)
                 {
                     pin = Nearest(pos, eventRadius, vertical, delegate (Pin q) { return Eligible(q) && (lootCats.Contains(q.Cat) || weaponCats.Contains(q.Cat)); });
+                    // Loot: wider reach (lootRadius), but never more than 1 m short of the next Loot pin, and only the closest one is marked
+                    Pin lp = NearestLoot(pos);
+                    if (lp != null && (pin == null || Dist2D(lp, pos) < Dist2D(pin, pos))) pin = lp;
                     if (pin == null) pin = Nearest(pos, itemRadius, vertical, delegate (Pin q) { return Eligible(q) && q.Cat == 32 && lootCats.Contains(32); });
                     if (pin == null) pin = Nearest(pos, weaponRadius, vertical, delegate (Pin q) { return Eligible(q) && weaponCats.Contains(q.Cat); });
                     if (pin == null) pin = Nearest(pos, collectRadius, vertical, delegate (Pin q) { return Eligible(q) && q.Cat != 15 && q.Cat != 16 && !IsHuntPin(q) && eventCats.Contains(q.Cat); });
                 }
                 // looting a body or chest next to a weapon pin is not picking the weapon up (Otis Miller's Revolver was marked early): weapons come from the ownership watch
                 if (pin != null && t == (uint)eEventType.LootComplete && weaponCats.Contains(pin.Cat)) pin = null;
+                // an item pin whose hash we know is only marked by that very item: picking up something else beside it (Arabian Prince book marked early) does not count
+                if (pin != null && t == (uint)eEventType.InventoryItemPickedUp && (pin.Cat == 32 || pin.Cat == 34))
+                {
+                    uint wantH = PinItemHash(pin.Name), gotH = EventHash(g, i, 5);
+                    if (wantH != 0 && gotH != 0 && gotH != wantH) { if (logEvents) Log("Pickup " + Hex(gotH) + " is not " + pin.Name + " (" + Hex(wantH) + "), not marking"); pin = null; }
+                }
                 bool nearColl = logEvents && evNearLogged < 400 && Nearest(pos, 25f, 30f, delegate (Pin q) { return eventCats.Contains(q.Cat) && q.Cat != 16 && NotDone(q); }) != null;
                 if (nearColl && !pick && (t != evLastT || now - evLastAt > 1500) && t != (uint)eEventType.PedCreated && t != (uint)eEventType.PedDestroyed)
                 {
@@ -1142,7 +1188,8 @@ public class AutoMarkDone : Script
                     Pin pin = null;
                     if (pc == 11) foreach (int fi in flipped) { Pin cp = CardPin(c, fi); if (cp != null && Eligible(cp)) { pin = cp; break; } }
                     if (pc == 12) foreach (int fi in flipped) { Pin bp = BonePin(c, fi); if (bp != null && Eligible(bp) && Dist2D(bp, ped.Position) <= BoneLearnRange) { pin = bp; break; } }
-                    if (pin == null) pin = Nearest(ped.Position, collectRadius, vertical, delegate (Pin q) { return q.Cat == pc && Eligible(q); });
+                    if (pin == null && pc == 22 && c.Map != null) foreach (int fi in flipped) { Pin mp; if (c.Map.TryGetValue(fi, out mp) && Eligible(mp)) { pin = mp; break; } }   // the exact pin of the carving that was just found
+                    if (pin == null) pin = Nearest(ped.Position, pc == 22 ? Math.Max(collectRadius, carvingRadius) : collectRadius, vertical, delegate (Pin q) { return q.Cat == pc && Eligible(q); });
                     if (pin != null) MarkDone(pin, "collectable-count");
                     else Log("Collectable " + c.Name + " rose to " + found + " but no unmarked pin within " + collectRadius + " m");
                 }
@@ -1266,7 +1313,7 @@ public class AutoMarkDone : Script
                 Vector3 l = locs[i]; if (Math.Abs(l.X) + Math.Abs(l.Y) < 0.01f) continue;
                 Pin best = null; float bd = float.MaxValue;
                 foreach (var q in cp) { float dx = q.X - l.X, dy = q.Y - l.Y, d = dx * dx + dy * dy; if (d < bd) { bd = d; best = q; } }
-                if (best == null || bd > catchupRadius * catchupRadius) continue;
+                if (best == null || bd > carvingRadius * carvingRadius) continue;
                 bool mutual = true;
                 for (int j = 0; j < c.Total && mutual; j++) { if (j == i) continue; float dx = best.X - locs[j].X, dy = best.Y - locs[j].Y; if (dx * dx + dy * dy < bd) mutual = false; }
                 if (mutual) map[i] = best;
@@ -1466,7 +1513,8 @@ public class AutoMarkDone : Script
             if (!fnd[i]) continue;
             Pin best = null; float bd = float.MaxValue;
             foreach (var pin in cp) { float dx = pin.X - l.X, dy = pin.Y - l.Y, d = dx * dx + dy * dy; if (d < bd) { bd = d; best = pin; } }
-            if (best == null || bd > catchupRadius * catchupRadius) { unmatched++; Log("Catch-up " + name + ": found item at " + l.X.ToString("0.0") + "," + l.Y.ToString("0.0") + " has no pin within " + catchupRadius + " m"); continue; }
+            float reach = pinCat == 22 ? Math.Max(catchupRadius, carvingRadius) : catchupRadius;
+            if (best == null || bd > reach * reach) { unmatched++; Log("Catch-up " + name + ": found item at " + l.X.ToString("0.0") + "," + l.Y.ToString("0.0") + " has no pin within " + reach + " m"); continue; }
             // mutual check: no other item is closer to this pin
             bool mutual = true;
             for (int j = 0; j < hs.Count; j++)
@@ -1561,6 +1609,14 @@ public class AutoMarkDone : Script
     static readonly string[] RecordName = { "dreamcatcher", "bounty", "hunting request", "place", "grave", "treasure", "legendary animal", "item request", "item or weapon" };
     readonly List<Record> records = new List<Record>(); bool recordsReady; int recordNext; bool bountyAuto = true, huntingAuto = true;
 
+    // The treasure_hunter script saves a completion flag per hunt when its final loot is taken: Global_40.f_12004.f_7 .. f_12 (the hunts in table order)
+    // final stage -> (flag index, bit)
+    static readonly int[][] HuntDone = { new[] { 4, 7, 8 }, new[] { 8, 8, 8 }, new[] { 12, 9, 8 }, new[] { 15, 10, 4 }, new[] { 19, 11, 8 }, new[] { 24, 12, 16 } };
+    bool HuntFinished(int stage)
+    {
+        foreach (var h in HuntDone) if (h[0] == stage) return (GInt(40 + 12004 + h[1]) & h[2]) != 0;
+        return false;
+    }
     unsafe int GInt(int index) { return unchecked((int)*RDR2.Game.GetGlobalPtr(index).MemoryAddress); }
 
     // collectible items and weapons the save can show: an item still in the satchel, a weapon you own. Only pairs confirmed by real pickups.
@@ -1594,7 +1650,7 @@ public class AutoMarkDone : Script
         if (r.Kind == 8) return RDR2.Native.MAP._MAP_IS_DISCOVERY_ACTIVE(unchecked((uint)PlaceHash[r.Key]));
         if (r.Kind == 11) return RDR2.Native.MAP._MAP_IS_DISCOVERY_ACTIVE(unchecked((uint)LegKill[r.Key])) || LegDeadFlag(r.Key);
         if (r.Kind == 9) return (GInt(40 + 8863 + 154) & (1 << r.Key)) != 0;
-        if (r.Kind == 10) return RDR2.Native.COLLECTION._COLLECTABLE_GET_NUM_FOUND(RDR2.Native.MISC.GET_HASH_KEY("TREASURE_HUNT_LOOT_" + r.Key.ToString("00"))) > 0;
+        if (r.Kind == 10) return RDR2.Native.COLLECTION._COLLECTABLE_GET_NUM_FOUND(RDR2.Native.MISC.GET_HASH_KEY("TREASURE_HUNT_LOOT_" + r.Key.ToString("00"))) > 0 || HuntFinished(r.Key);
         if (r.Kind == 7) return RDR2.Native.COLLECTION._COLLECTABLE_GET_NUM_FOUND(RDR2.Native.MISC.GET_HASH_KEY("TAXIDERMY_ORDER_0" + r.Key)) > 0;
         // bounty: poster picked up (the mission is on the accepted list, Global_40.f_450, count at f_1094) or already completed
         int count = GInt(40 + 1094);
@@ -1660,6 +1716,7 @@ public class AutoMarkDone : Script
             if (r.Kind == 8) Log("Places: " + r.Pin.Name + " is recorded as examined in this save");
             if (catchUp && Eligible(r.Pin)) { MarkDoneQuiet(r.Pin, "eraser-" + RecordName[r.Kind - 5]); marked[r.Kind - 5]++; }
         }
+        { var sb = new System.Text.StringBuilder("Treasure hunt flags f_1..f_12:"); for (int k = 1; k <= 12; k++) sb.Append(" ").Append(k).Append("=").Append(GInt(40 + 12004 + k).ToString("x")); Log(sb.ToString()); }
         recordsReady = true;
         ApplyHunt();
         for (int k = 0; k < 9; k++) Log("Eraser " + RecordName[k] + "s: " + found[k] + " recorded in this save, " + marked[k] + " newly marked");
@@ -2049,16 +2106,20 @@ public class AutoMarkDone : Script
     }
 
     // available now: the game has a blip for it, or it is the mission being played
+    // once a mission has been seen available it stays visible until finished: blips vanish for a while after other missions
+    // start or end, and that must never hide it again or (when none is left) reveal the whole chapter
+    HashSet<string> openSeen = new HashSet<string>(); int openSeenChapter = -1;
     bool Available(Pin p)
     {
         List<int[]> list;
         if (missionOf == null || !missionOf.TryGetValue(p.Id, out list)) return true;
+        if (openSeen.Contains(p.Id)) return true;
         foreach (var c in list)
         {
             int state = GInt(12106 + 1 + c[0] * 7 + 1);
-            if (state >= 1 && state <= 4) return true;
+            if (state >= 1 && state <= 4) { openSeen.Add(p.Id); return true; }
             int blip = GInt(c[1]);
-            if (blip != 0 && RDR2.Native.MAP.DOES_BLIP_EXIST(blip)) return true;
+            if (blip != 0 && RDR2.Native.MAP.DOES_BLIP_EXIST(blip)) { openSeen.Add(p.Id); return true; }
         }
         return false;
     }
@@ -2189,6 +2250,7 @@ public class AutoMarkDone : Script
         if (!spoilerMode || !recordsReady) return;
         int chapter = ChapterNow();
         if (chapter < 0) { Log("Spoiler Proof: camp value " + GInt(40 + 4283) + " not understood, nothing changed"); return; }
+        if (openSeenChapter != chapter) { openSeen.Clear(); openSeenChapter = chapter; }
         spoilerApplied = chapter;
         LoadSpoiler();
         var later = new List<Pin>(); var unlater = new List<Pin>(); var complete = new List<Pin>(); var uncomplete = new List<Pin>();
@@ -2229,7 +2291,12 @@ public class AutoMarkDone : Script
         Log("Spoiler Proof, chapter index " + chapter + " (camp " + GInt(40 + 4283) + "): " + later.Count + " set to Later, " + unlater.Count + " revealed, " + complete.Count + " completed, " + uncomplete.Count + " taken back");
         CountMark(complete.Count); CountMark(-uncomplete.Count);
         if (announce || later.Count + unlater.Count + complete.Count + uncomplete.Count > 0)
-            ShowNotes(new List<string> { "Spoiler Proof, " + CatNames[chapter] + ": " + (complete.Count - finished) + " past and " + finished + " finished completed, " + hidden + " upcoming set to Later" }, Game.GameTime);
+        {
+            string note = "Spoiler Proof, " + CatNames[chapter] + ": " + (complete.Count - finished) + " past and " + finished + " finished completed, " + hidden + " upcoming set to Later";
+            // automatic runs are silent (they can happen mid-mission): the line only goes into the F7 report; switching it on in the menu still shows the toast
+            if (!announce) AddReport(note);
+            else ShowNotes(new List<string> { note }, Game.GameTime);
+        }
     }
 
     void RestoreSpoiler()
